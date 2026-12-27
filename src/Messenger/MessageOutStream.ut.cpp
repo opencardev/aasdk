@@ -223,6 +223,176 @@ TEST_F(MessageOutStreamUnitTest, MessageOutStream_SendSplittedMessage)
     ioService_.run();
 }
 
+namespace {
+
+// Android Auto reads each frame into a 16384 byte buffer.
+constexpr size_t kPhoneFrameBufferSize = 16384;
+// TLS record overhead added to each encrypted frame, as used by Cryptor::decrypt.
+constexpr size_t kEncryptionOverhead = 29;
+// Plain payload per frame, as MessageOutStream::cMaxFramePayloadSize.
+constexpr size_t kMaxFramePayloadSize = 16128;
+
+// The bytes sent for one frame: the header, the frame size, then the payload.
+common::Data frameBytes(const FrameHeader& frameHeader, const FrameSize& frameSize, const common::Data& payload)
+{
+    common::Data data(frameHeader.getData());
+    const auto& frameSizeData = frameSize.getData();
+    data.insert(data.end(), frameSizeData.begin(), frameSizeData.end());
+    data.insert(data.end(), payload.begin(), payload.end());
+    return data;
+}
+
+// What the cryptor leaves in the frame buffer for a chunk of plainLength bytes: the header, room for
+// the frame size, then the ciphertext.
+common::Data encryptedFrameBuffer(const FrameHeader& frameHeader, size_t frameSizeLength, size_t plainLength)
+{
+    common::Data data(frameHeader.getData());
+    data.resize(data.size() + frameSizeLength + plainLength + kEncryptionOverhead, 0x5F);
+    return data;
+}
+
+}
+
+TEST_F(MessageOutStreamUnitTest, MessageOutStream_PlainPayloadJustBelowLimitIsOneFrame)
+{
+    const common::Data payload(kMaxFramePayloadSize - 1, 0x5E);
+    const FrameHeader frameHeader(ChannelId::MEDIA_SINK_VIDEO, FrameType::BULK, EncryptionType::PLAIN, MessageType::CONTROL);
+
+    transport::ITransport::SendPromise::Pointer transportSendPromise;
+    EXPECT_CALL(transportMock_, send(frameBytes(frameHeader, FrameSize(payload.size()), payload), _))
+        .WillOnce(SaveArg<1>(&transportSendPromise));
+
+    Message::Pointer message(std::make_shared<Message>(ChannelId::MEDIA_SINK_VIDEO, EncryptionType::PLAIN, MessageType::CONTROL));
+    message->insertPayload(payload);
+    MessageOutStream::Pointer messageOutStream(std::make_shared<MessageOutStream>(ioService_, transport_, cryptor_));
+    messageOutStream->stream(message, std::move(sendPromise_));
+
+    ioService_.run();
+    ioService_.reset();
+
+    EXPECT_CALL(sendPromiseHandlerMock_, onReject(_)).Times(0);
+    EXPECT_CALL(sendPromiseHandlerMock_, onResolve());
+    transportSendPromise->resolve();
+    ioService_.run();
+}
+
+TEST_F(MessageOutStreamUnitTest, MessageOutStream_PlainPayloadAtLimitIsSplit)
+{
+    const common::Data firstPayload(kMaxFramePayloadSize, 0x5E);
+    const common::Data lastPayload;
+
+    const FrameHeader firstHeader(ChannelId::MEDIA_SINK_VIDEO, FrameType::FIRST, EncryptionType::PLAIN, MessageType::CONTROL);
+    const FrameHeader lastHeader(ChannelId::MEDIA_SINK_VIDEO, FrameType::LAST, EncryptionType::PLAIN, MessageType::CONTROL);
+
+    transport::ITransport::SendPromise::Pointer transportSendPromise;
+    EXPECT_CALL(transportMock_, send(frameBytes(firstHeader, FrameSize(firstPayload.size(), firstPayload.size()), firstPayload), _))
+        .WillOnce(SaveArg<1>(&transportSendPromise));
+
+    Message::Pointer message(std::make_shared<Message>(ChannelId::MEDIA_SINK_VIDEO, EncryptionType::PLAIN, MessageType::CONTROL));
+    message->insertPayload(firstPayload);
+    MessageOutStream::Pointer messageOutStream(std::make_shared<MessageOutStream>(ioService_, transport_, cryptor_));
+    messageOutStream->stream(message, std::move(sendPromise_));
+
+    ioService_.run();
+    ioService_.reset();
+
+    // A message of exactly the limit is followed by an empty LAST frame.
+    EXPECT_CALL(transportMock_, send(frameBytes(lastHeader, FrameSize(lastPayload.size()), lastPayload), _))
+        .WillOnce(SaveArg<1>(&transportSendPromise));
+    transportSendPromise->resolve();
+    ioService_.run();
+    ioService_.reset();
+
+    EXPECT_CALL(sendPromiseHandlerMock_, onReject(_)).Times(0);
+    EXPECT_CALL(sendPromiseHandlerMock_, onResolve());
+    transportSendPromise->resolve();
+    ioService_.run();
+}
+
+TEST_F(MessageOutStreamUnitTest, MessageOutStream_PlainPayloadJustAboveLimitIsSplit)
+{
+    const common::Data firstPayload(kMaxFramePayloadSize, 0x5E);
+    const common::Data lastPayload(1, 0x5E);
+    const size_t totalSize = firstPayload.size() + lastPayload.size();
+
+    const FrameHeader firstHeader(ChannelId::MEDIA_SINK_VIDEO, FrameType::FIRST, EncryptionType::PLAIN, MessageType::CONTROL);
+    const FrameHeader lastHeader(ChannelId::MEDIA_SINK_VIDEO, FrameType::LAST, EncryptionType::PLAIN, MessageType::CONTROL);
+
+    transport::ITransport::SendPromise::Pointer transportSendPromise;
+    EXPECT_CALL(transportMock_, send(frameBytes(firstHeader, FrameSize(firstPayload.size(), totalSize), firstPayload), _))
+        .WillOnce(SaveArg<1>(&transportSendPromise));
+
+    Message::Pointer message(std::make_shared<Message>(ChannelId::MEDIA_SINK_VIDEO, EncryptionType::PLAIN, MessageType::CONTROL));
+    message->insertPayload(firstPayload);
+    message->insertPayload(lastPayload);
+    MessageOutStream::Pointer messageOutStream(std::make_shared<MessageOutStream>(ioService_, transport_, cryptor_));
+    messageOutStream->stream(message, std::move(sendPromise_));
+
+    ioService_.run();
+    ioService_.reset();
+
+    EXPECT_CALL(transportMock_, send(frameBytes(lastHeader, FrameSize(lastPayload.size()), lastPayload), _))
+        .WillOnce(SaveArg<1>(&transportSendPromise));
+    transportSendPromise->resolve();
+    ioService_.run();
+    ioService_.reset();
+
+    EXPECT_CALL(sendPromiseHandlerMock_, onReject(_)).Times(0);
+    EXPECT_CALL(sendPromiseHandlerMock_, onResolve());
+    transportSendPromise->resolve();
+    ioService_.run();
+}
+
+TEST_F(MessageOutStreamUnitTest, MessageOutStream_EncryptedSplitFrameFitsPhoneBuffer)
+{
+    const size_t firstPlainLength = kMaxFramePayloadSize;
+    const size_t lastPlainLength = 1;
+    const size_t totalSize = firstPlainLength + lastPlainLength;
+    const size_t firstCipherLength = firstPlainLength + kEncryptionOverhead;
+    const size_t lastCipherLength = lastPlainLength + kEncryptionOverhead;
+
+    // The first frame is the largest the cryptor is ever given, and its encrypted form must fit the phone's buffer.
+    static_assert(kMaxFramePayloadSize + kEncryptionOverhead <= kPhoneFrameBufferSize,
+                  "an encrypted frame must fit the phone's frame buffer");
+
+    const FrameHeader firstHeader(ChannelId::MEDIA_SINK_VIDEO, FrameType::FIRST, EncryptionType::ENCRYPTED, MessageType::CONTROL);
+    const FrameHeader lastHeader(ChannelId::MEDIA_SINK_VIDEO, FrameType::LAST, EncryptionType::ENCRYPTED, MessageType::CONTROL);
+
+    const common::Data firstCipher(firstCipherLength, 0x5F);
+    const common::Data lastCipher(lastCipherLength, 0x5F);
+
+    EXPECT_CALL(cryptorMock_, encrypt(_, ::testing::Field(&common::DataConstBuffer::size, firstPlainLength)))
+        .WillOnce(DoAll(SetArgReferee<0>(encryptedFrameBuffer(firstHeader, FrameSize::getSizeOf(FrameSizeType::EXTENDED), firstPlainLength)),
+                        Return(firstCipherLength)));
+    EXPECT_CALL(cryptorMock_, encrypt(_, ::testing::Field(&common::DataConstBuffer::size, lastPlainLength)))
+        .WillOnce(DoAll(SetArgReferee<0>(encryptedFrameBuffer(lastHeader, FrameSize::getSizeOf(FrameSizeType::SHORT), lastPlainLength)),
+                        Return(lastCipherLength)));
+
+    transport::ITransport::SendPromise::Pointer transportSendPromise;
+    EXPECT_CALL(transportMock_, send(frameBytes(firstHeader, FrameSize(firstCipherLength, totalSize), firstCipher), _))
+        .WillOnce(SaveArg<1>(&transportSendPromise));
+
+    Message::Pointer message(std::make_shared<Message>(ChannelId::MEDIA_SINK_VIDEO, EncryptionType::ENCRYPTED, MessageType::CONTROL));
+    message->insertPayload(common::Data(firstPlainLength, 0x5E));
+    message->insertPayload(common::Data(lastPlainLength, 0x5E));
+    MessageOutStream::Pointer messageOutStream(std::make_shared<MessageOutStream>(ioService_, transport_, cryptor_));
+    messageOutStream->stream(message, std::move(sendPromise_));
+
+    ioService_.run();
+    ioService_.reset();
+
+    EXPECT_CALL(transportMock_, send(frameBytes(lastHeader, FrameSize(lastCipherLength), lastCipher), _))
+        .WillOnce(SaveArg<1>(&transportSendPromise));
+    transportSendPromise->resolve();
+    ioService_.run();
+    ioService_.reset();
+
+    EXPECT_CALL(sendPromiseHandlerMock_, onReject(_)).Times(0);
+    EXPECT_CALL(sendPromiseHandlerMock_, onResolve());
+    transportSendPromise->resolve();
+    ioService_.run();
+}
+
 }
 }
 }
